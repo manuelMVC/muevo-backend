@@ -14,6 +14,8 @@
   [data-theme="light"] { --bg: #F4F4F2; --card: #FFFFFF; --white: #1A1A1A; --muted: #6B6B6B; --border: rgba(0,0,0,0.12); }
   body { background: var(--bg); color: var(--white); font-family: var(--font); font-size: 14px; line-height: 1.5; padding: 32px 16px 64px; }
   .wrap { max-width: 720px; margin: 0 auto; }
+  .where { float: right; font-size: 12px; color: var(--muted); }
+  [hidden] { display: none !important; }
   .brand { font-weight: 600; font-size: 18px; margin-bottom: 4px; }
   .brand small { color: var(--orange); font-size: 11px; letter-spacing: .5px; text-transform: uppercase; margin-left: 8px; }
   h1 { font-size: 22px; margin: 18px 0 6px; font-weight: 600; }
@@ -39,9 +41,10 @@
 </head>
 <body>
 <div class="wrap">
+  <div class="where"><span id="countryName"></span> · <a href="/">Cambiar país</a></div>
   <div class="brand">muevo<small>Warehouses</small></div>
-  <h1>Registrá tu empresa</h1>
-  <p class="lead">Contanos quién sos y desde dónde despachás. Revisamos los datos antes de activar la cuenta y te avisamos por correo.</p>
+  <h1>Registra tu empresa</h1>
+  <p class="lead">Cuéntanos quién eres y desde dónde despachas. Revisamos los datos antes de activar la cuenta y te avisamos por correo.</p>
 
   <div id="msg" class="msg" hidden></div>
 
@@ -51,11 +54,11 @@
       <div class="grid">
         <label>Nombre comercial<input id="company_name" required maxlength="255"></label>
         <label>Razón social<input id="legal_name" required maxlength="255"></label>
-        <label>EIN<input id="tax_id" required placeholder="12-3456789" maxlength="20"></label>
+        <label><span id="tax_label">Identificación fiscal</span><input id="tax_id" required maxlength="20"></label>
         <label>Rubro<input id="industry" maxlength="100" placeholder="retail, legal, salud…"></label>
         <label>Paradas estimadas por mes<input id="estimated_monthly_stops" type="number" min="1" inputmode="numeric"></label>
       </div>
-      <p class="hint" style="margin-top:12px">Tipos de servicio que vas a usar (elegí uno o varios; después los podés cambiar):</p>
+      <p class="hint" style="margin-top:12px">Tipos de servicio que vas a usar (elige uno o varios; después los puedes cambiar):</p>
       <div class="modes" id="modes" role="group" aria-label="Tipos de servicio" style="flex-direction:column;gap:8px">
         <span class="hint" id="modesLoading">Cargando servicios…</span>
       </div>
@@ -69,8 +72,8 @@
         <label>Correo de contacto<input id="contact_email" type="email" required maxlength="255"></label>
         <label>Dirección<input id="address_line1" required maxlength="255"></label>
         <label>Ciudad<input id="city" required maxlength="100"></label>
-        <label>Estado (2 letras)<input id="state" required maxlength="2" placeholder="FL" style="text-transform:uppercase"></label>
-        <label>Código postal<input id="zip_code" maxlength="10" inputmode="numeric"></label>
+        <label>Estado<select id="state" required></select></label>
+        <label class="zip">Código postal<input id="zip_code" maxlength="10" inputmode="numeric"></label>
       </div>
     </fieldset>
 
@@ -81,8 +84,8 @@
         <label>Nombre del warehouse<input id="warehouse_name" required maxlength="255"></label>
         <label>Dirección<input id="warehouse_address_line1" required maxlength="255"></label>
         <label>Ciudad<input id="warehouse_city" required maxlength="100"></label>
-        <label>Estado (2 letras)<input id="warehouse_state" required maxlength="2" placeholder="FL" style="text-transform:uppercase"></label>
-        <label>Código postal<input id="warehouse_zip_code" maxlength="10" inputmode="numeric"></label>
+        <label>Estado<select id="warehouse_state" required></select></label>
+        <label class="zip">Código postal<input id="warehouse_zip_code" maxlength="10" inputmode="numeric"></label>
         <label>Muelles de carga<input id="warehouse_docks_count" type="number" min="1" value="1" inputmode="numeric"></label>
       </div>
     </fieldset>
@@ -98,9 +101,10 @@
 
     <button class="primary" id="submitBtn" type="submit">Enviar solicitud</button>
   </form>
-  <p class="foot">¿Ya tenés cuenta? <a href="/login.html">Iniciá sesión</a> · ¿Sos una empresa de transporte? <a href="/register-transport.html">Registrate acá</a></p>
+  <p class="foot">¿Ya tienes cuenta? <a id="loginLink" href="/login.html">Inicia sesión</a> · ¿Eres una empresa de transporte? <a id="otherLink" href="/">Regístrate aquí</a></p>
 </div>
 
+<script src="/country.js"></script>
 <script>
 const $ = id => document.getElementById(id);
 function escHtml(v) {
@@ -111,14 +115,14 @@ try { document.documentElement.setAttribute('data-theme', localStorage.getItem('
 function showMsg(text, kind) { const m = $('msg'); m.textContent = text; m.className = 'msg ' + kind; m.hidden = false; window.scrollTo({ top: 0, behavior: 'smooth' }); }
 
 function formatError(body) {
-  if (!body) return 'No pudimos enviar la solicitud. Probá de nuevo.';
+  if (!body) return 'No pudimos enviar la solicitud. Inténtalo de nuevo.';
   if (typeof body.detail === 'string') return body.detail;
   if (Array.isArray(body.detail)) {
-    const labels = { company_name: 'Nombre comercial', legal_name: 'Razón social', tax_id: 'EIN', contact_name: 'Contacto', contact_phone: 'Teléfono',
+    const labels = { company_name: 'Nombre comercial', legal_name: 'Razón social', tax_id: 'Identificación fiscal', contact_name: 'Contacto', contact_phone: 'Teléfono',
       address_line1: 'Dirección de la empresa', city: 'Ciudad', state: 'Estado', warehouse_name: 'Nombre del warehouse',
       warehouse_address_line1: 'Dirección del warehouse', warehouse_city: 'Ciudad del warehouse', warehouse_state: 'Estado del warehouse',
       admin_full_name: 'Nombre del administrador', admin_email: 'Correo del administrador', admin_password: 'Contraseña', service_types: 'Servicios' };
-    return 'Revisá estos campos: ' + [...new Set(body.detail.map(d => labels[d.loc[d.loc.length - 1]] || d.loc[d.loc.length - 1]))].join(', ') + '.';
+    return 'Revisa estos campos: ' + [...new Set(body.detail.map(d => labels[d.loc[d.loc.length - 1]] || d.loc[d.loc.length - 1]))].join(', ') + '.';
   }
   return 'No pudimos enviar la solicitud.';
 }
@@ -132,29 +136,53 @@ function formatError(body) {
       <label><input type="checkbox" value="${escHtml(st.code)}"> <span><strong>${escHtml(st.name)}</strong>${st.description ? ' <span class="hint">— ' + escHtml(st.description) + '</span>' : ''}</span></label>`).join('')
       || '<span class="hint">No hay servicios disponibles por ahora.</span>';
   } catch (e) {
-    $('modes').innerHTML = '<span class="hint">No pudimos cargar los servicios. Recargá la página.</span>';
+    $('modes').innerHTML = '<span class="hint">No pudimos cargar los servicios. Recarga la página.</span>';
   }
 })();
 
 // "Misma dirección": copia los datos de la empresa al warehouse
 const PAIRS = [['address_line1', 'warehouse_address_line1'], ['city', 'warehouse_city'], ['state', 'warehouse_state'], ['zip_code', 'warehouse_zip_code']];
-function syncWarehouse() { if ($('same').checked) PAIRS.forEach(([a, b]) => { $(b).value = $(a).value; }); PAIRS.forEach(([, b]) => { $(b).readOnly = $('same').checked; }); }
+function syncWarehouse() { if ($('same').checked) PAIRS.forEach(([a, b]) => { $(b).value = $(a).value; }); PAIRS.forEach(([, b]) => { $(b)[$(b).tagName === 'SELECT' ? 'disabled' : 'readOnly'] = $('same').checked; }); }
 $('same').addEventListener('change', syncWarehouse);
 PAIRS.forEach(([a]) => $(a).addEventListener('input', syncWarehouse));
+
+// El país sale de la URL (/us/..., /ve/...)
+let COUNTRY = null;
+(async function setupCountry() {
+  try {
+    COUNTRY = await Muevo.country();
+    if (!COUNTRY) throw new Error('país desconocido');
+    document.title = document.title + ' · ' + COUNTRY.name;
+    $('countryName').textContent = COUNTRY.name;
+    $('tax_label').textContent = COUNTRY.tax_label;
+    $('tax_id').placeholder = COUNTRY.tax_placeholder;
+    $('contact_phone').placeholder = COUNTRY.phone_placeholder;
+    if (!COUNTRY.has_zip) document.querySelectorAll('.zip').forEach(el => { el.hidden = true; });
+    $('loginLink').href = `/${COUNTRY.slug}/login`;
+    $('otherLink').href = `/${COUNTRY.slug}/register-transport`;
+    await Muevo.bindLocation(COUNTRY.iso2, 'state', 'city');
+    await Muevo.bindLocation(COUNTRY.iso2, 'warehouse_state', 'warehouse_city');
+  } catch (e) {
+    showMsg('No pudimos cargar los datos del país. Vuelve a la página principal e inténtalo de nuevo.', 'err');
+    $('submitBtn').disabled = true;
+  }
+})();
 
 $('form').addEventListener('submit', async e => {
   e.preventDefault();
   $('msg').hidden = true;
   const modes = [...document.querySelectorAll('#modes input:checked')].map(i => i.value);
-  if (!modes.length) return showMsg('Elegí al menos un tipo de servicio.', 'err');
+  if (!modes.length) return showMsg('Elige al menos un tipo de servicio.', 'err');
+  if (!COUNTRY) return showMsg('No pudimos identificar el país. Vuelve a la página principal.', 'err');
   const val = id => $(id).value.trim();
   const body = {
+    country: COUNTRY.iso2,
     company_name: val('company_name'), legal_name: val('legal_name'), tax_id: val('tax_id'), industry: val('industry') || null,
     service_types: modes, estimated_monthly_stops: val('estimated_monthly_stops') ? parseInt(val('estimated_monthly_stops'), 10) : null,
     contact_name: val('contact_name'), contact_email: val('contact_email'), contact_phone: val('contact_phone'),
-    address_line1: val('address_line1'), city: val('city'), state: val('state').toUpperCase(), zip_code: val('zip_code') || null,
+    address_line1: val('address_line1'), city: val('city'), state: val('state'), zip_code: val('zip_code') || null,
     warehouse_name: val('warehouse_name'), warehouse_address_line1: val('warehouse_address_line1'), warehouse_city: val('warehouse_city'),
-    warehouse_state: val('warehouse_state').toUpperCase(), warehouse_zip_code: val('warehouse_zip_code') || null,
+    warehouse_state: val('warehouse_state'), warehouse_zip_code: val('warehouse_zip_code') || null,
     warehouse_docks_count: parseInt(val('warehouse_docks_count') || '1', 10) || 1,
     admin_full_name: val('admin_full_name'), admin_email: val('admin_email'), admin_password: $('admin_password').value,
   };
@@ -166,7 +194,7 @@ $('form').addEventListener('submit', async e => {
     $('form').hidden = true;
     showMsg(data.message || 'Solicitud recibida. Te avisamos por correo cuando la revisemos.', 'ok');
   } catch (err) {
-    showMsg('No pudimos conectar con el servidor. Probá de nuevo en unos minutos.', 'err');
+    showMsg('No pudimos conectar con el servidor. Inténtalo en unos minutos.', 'err');
   } finally {
     $('submitBtn').disabled = false;
   }

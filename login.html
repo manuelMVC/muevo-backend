@@ -87,12 +87,18 @@
       style="background:none;border:none;cursor:pointer;font-size:18px;opacity:.6">🌙</button>
   </div>
   <div class="quick-access">Portal warehouse, transportista, o conductor — el sistema te redirige automáticamente</div>
-  <div class="quick-access" style="margin-top:10px">¿Tenés una empresa de transporte? <a href="/register-transport.html" style="color:#F47B20">Registrala acá</a></div>
-  <div class="quick-access" style="margin-top:6px">¿Querés despachar con Muevo? <a href="/register-warehouse.html" style="color:#F47B20">Registrá tu empresa</a></div>
+  <div class="quick-access" style="margin-top:10px">¿Tienes una empresa de transporte? <a data-register="transport" href="/" style="color:#F47B20">Regístrala aquí</a></div>
+  <div class="quick-access" style="margin-top:6px">¿Quieres despachar con Muevo? <a data-register="warehouse" href="/" style="color:#F47B20">Registra tu empresa</a></div>
 </div>
 
 <script>
 const API_BASE = '/api/v1';
+
+// En /us/login o /ve/login los registros son los de ese país; en /login.html se elige en la página principal.
+const COUNTRY_SLUG = location.pathname.split('/')[1];
+if (/^[a-z]{2}$/.test(COUNTRY_SLUG)) {
+  document.querySelectorAll('[data-register]').forEach(a => { a.href = `/${COUNTRY_SLUG}/register-${a.dataset.register}`; });
+}
 
 // Escape de texto de terceros (p. ej. nombres de empresa) antes de armar HTML.
 function escHtml(v) {

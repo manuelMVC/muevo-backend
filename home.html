@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Muevo — Elige tu país</title>
+<style>
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+  :root {
+    --bg: #0D0D0D; --card: #1C1C1C; --orange: #F47B20; --white: #F8FAFB; --muted: #8A8A8A;
+    --border: rgba(255,255,255,0.10);
+    --font: -apple-system, 'SF Pro Display', 'Segoe UI', sans-serif;
+  }
+  [data-theme="light"] { --bg: #F4F4F2; --card: #FFFFFF; --white: #1A1A1A; --muted: #6B6B6B; --border: rgba(0,0,0,0.12); }
+  body { background: var(--bg); color: var(--white); font-family: var(--font); line-height: 1.5; min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 32px 16px; }
+  main { width: 100%; max-width: 560px; text-align: center; }
+  .brand { font-weight: 700; font-size: 34px; letter-spacing: -.5px; }
+  .brand b { color: var(--orange); }
+  p { color: var(--muted); margin-top: 8px; }
+  h1 { font-size: 20px; font-weight: 600; margin: 32px 0 16px; }
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 14px; }
+  .card { display: block; background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 26px 16px; color: var(--white); text-decoration: none; }
+  .card:hover, .card:focus-visible { border-color: var(--orange); outline: none; }
+  .flag { font-size: 34px; display: block; }
+  .name { font-weight: 600; margin-top: 8px; display: block; }
+  .path { color: var(--muted); font-size: 12px; }
+  .foot { margin-top: 28px; font-size: 13px; }
+  .foot a { color: var(--orange); }
+</style>
+</head>
+<body>
+<main>
+  <div class="brand">muevo<b>.</b></div>
+  <p>Conectamos empresas que despachan con transportistas verificados.</p>
+  <h1>¿En qué país operas?</h1>
+  <div class="cards" id="cards"><p>Cargando…</p></div>
+  <p class="foot">¿Ya tienes cuenta? <a href="/login.html">Inicia sesión</a></p>
+</main>
+<script src="/country.js"></script>
+<script>
+try { document.documentElement.setAttribute('data-theme', localStorage.getItem('muevo_theme') || 'dark'); } catch (e) {}
+
+(async () => {
+  const cards = document.getElementById('cards');
+  try {
+    cards.replaceChildren(...(await Muevo.countries()).map(c => {
+      const a = document.createElement('a');
+      a.className = 'card';
+      a.href = '/' + c.slug;
+      for (const [cls, text] of [['flag', c.flag], ['name', c.name], ['path', '/' + c.slug]]) {
+        const s = document.createElement('span');
+        s.className = cls; s.textContent = text; a.append(s);
+      }
+      return a;
+    }));
+  } catch (e) {
+    cards.textContent = 'No pudimos cargar los países. Recarga la página.';
+  }
+})();
+</script>
+</body>
+</html>

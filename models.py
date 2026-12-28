@@ -284,6 +284,7 @@ class TransportCompany(Base):
     city                                          = Column(String(100), nullable=True)
     state                                          = Column(String(50), nullable=True)
     zip_code                                        = Column(String(20), nullable=True)
+    country                                             = Column(String(2), nullable=False, default="US", server_default="US")
     base_lat                                          = Column(Float, nullable=True)
     base_lng                                           = Column(Float, nullable=True)
 
@@ -2084,6 +2085,7 @@ class TransportApplication(Base):
     city                    = Column(String(100), nullable=False)
     state                   = Column(String(50),  nullable=False)
     zip_code                = Column(String(20),  nullable=True)
+    country                 = Column(String(2),   nullable=False, default="US", server_default="US")
 
     # Administrador que se crea al aprobar
     admin_full_name         = Column(String(255), nullable=False)
@@ -2127,6 +2129,7 @@ class CompanyApplication(Base):
     city                     = Column(String(100), nullable=False)
     state                    = Column(String(50),  nullable=False)
     zip_code                 = Column(String(20),  nullable=True)
+    country                  = Column(String(2),   nullable=False, default="US", server_default="US")
 
     # Primer warehouse (origen de las rutas)
     warehouse_name           = Column(String(255), nullable=False)

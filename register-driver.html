@@ -53,7 +53,7 @@
     <fieldset>
       <legend>Licencia de conducir</legend>
       <div class="grid">
-        <label>Estado que la emitió (2 letras)<input id="license_state" required maxlength="2" placeholder="FL" style="text-transform:uppercase"></label>
+        <label>Estado que la emitió<select id="license_state" required></select></label>
         <label>Vence el<input id="license_expires" type="date" required></label>
       </div>
       <p class="hint" style="margin-top:8px">Tu empresa revisa tu licencia antes de aprobarte.</p>
@@ -69,6 +69,7 @@
   </form>
 </div>
 
+<script src="/country.js"></script>
 <script>
 const $ = id => document.getElementById(id);
 try { document.documentElement.setAttribute('data-theme', localStorage.getItem('muevo_theme') || 'dark'); } catch (e) {}
@@ -90,12 +91,13 @@ function formatError(body) {
 }
 
 (async function load() {
-  if (!token) { $('lead').textContent = ''; showMsg('Falta el enlace de invitación. Abrí el enlace que te envió tu empresa.', 'err'); return; }
+  if (!token) { $('lead').textContent = ''; showMsg('Falta el enlace de invitación. Abre el enlace que te envió tu empresa.', 'err'); return; }
   try {
     const res = await fetch('/api/v1/driver-invitations/' + encodeURIComponent(token));
     const data = await res.json().catch(() => null);
     if (!res.ok) { $('lead').textContent = ''; showMsg(formatError(data), 'err'); return; }
     $('lead').textContent = data.company_name + ' te invitó a trabajar como conductor en Muevo.';
+    await Muevo.bindLocation(data.country, 'license_state');
     $('email').value = data.email;
     if (data.full_name) $('full_name').value = data.full_name;
     $('form').hidden = false;
@@ -115,7 +117,7 @@ $('form').addEventListener('submit', async e => {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         full_name: $('full_name').value.trim(), phone: $('phone').value.trim(), password: $('password').value,
-        license_state: $('license_state').value.trim().toUpperCase(), license_expires: $('license_expires').value,
+        license_state: $('license_state').value, license_expires: $('license_expires').value,
       }),
     });
     const data = await res.json().catch(() => null);

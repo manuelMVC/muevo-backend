@@ -233,7 +233,7 @@ async function renderApplications() {
         <thead><tr><th>Empresa</th><th>Licencias y seguro</th><th>Ubicación</th><th>Administrador</th><th>Estado</th><th></th></tr></thead>
         <tbody>${rows.map(a => `
           <tr>
-            <td>${esc(a.company_name)}<div class="muted">${esc(a.legal_name)} · EIN <span class="mono">${esc(a.tax_id)}</span></div>
+            <td>${esc(a.company_name)}<div class="muted">${esc(a.legal_name)} · ${a.country === 'VE' ? 'RIF' : 'EIN'} <span class="mono">${esc(a.tax_id)}</span> · <strong>${esc(a.country)}</strong></div>
               <div class="muted">${esc((a.service_modes || []).join(', '))}${a.fleet_size ? ' · ' + a.fleet_size + ' vehículos' : ''}</div></td>
             <td class="mono">${a.dot_number ? 'DOT ' + esc(a.dot_number) : ''}${a.dot_number && a.mc_number ? '<br>' : ''}${a.mc_number ? 'MC ' + esc(a.mc_number) : ''}
               <div class="muted">${esc(a.insurance_policy_number)} · vence ${esc(a.insurance_expires)}</div></td>
@@ -292,7 +292,7 @@ async function renderCompanyApplications() {
         <thead><tr><th>Empresa</th><th>Warehouse</th><th>Contacto</th><th>Administrador</th><th>Estado</th><th></th></tr></thead>
         <tbody>${rows.map(a => `
           <tr>
-            <td>${esc(a.company_name)}<div class="muted">${esc(a.legal_name)} · EIN <span class="mono">${esc(a.tax_id)}</span></div>
+            <td>${esc(a.company_name)}<div class="muted">${esc(a.legal_name)} · ${a.country === 'VE' ? 'RIF' : 'EIN'} <span class="mono">${esc(a.tax_id)}</span> · <strong>${esc(a.country)}</strong></div>
               <div class="muted">${esc(a.industry || '')}${a.industry ? ' · ' : ''}${esc((a.service_types || []).join(', '))}${a.estimated_monthly_stops ? ' · ' + a.estimated_monthly_stops + ' paradas/mes' : ''}</div>
               <div class="muted">${esc([a.address_line1, a.city, a.state].filter(Boolean).join(', '))}</div></td>
             <td>${esc(a.warehouse_name)}<div class="muted">${esc([a.warehouse_address_line1, a.warehouse_city, a.warehouse_state].filter(Boolean).join(', '))}</div>

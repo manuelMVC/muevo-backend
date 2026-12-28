@@ -150,6 +150,7 @@ El código de cliente que el warehouse asigna a cada parada (ej: `CLI-001`) es t
 ### 4.1.2 Geografía: país > estado > ciudad (octubre 2026, migración `032_geography`)
 Tablas `countries`, `states` y `cities` para armar rutas por zona. Antes país/estado/ciudad eran texto libre en `companies`, `warehouses`, `transport_companies` y `route_details`, y en los datos de demo las paradas tenían ciudad y estado vacíos.
 - **Datos cargados** (`seed_geography.py`, desde `data/us_geography.json`, generado de los códigos postales de GeoNames, licencia CC BY 4.0): EE.UU., sus 50 estados y 29.537 ciudades de todos los estados. Son los lugares postales, o sea todo lo que tiene código postal, no solo municipios (por eso hay barrios y localidades además de ciudades). Cada estado tiene entre cientos y unas 1.800 entradas; Pensilvania (1.786), Nueva York (1.610) y Texas (1.469) son los que más tienen. Washington D.C. y los territorios no están cargados.
+- **Venezuela** (diciembre 2026): 23 estados, Distrito Capital y Dependencias Federales (códigos ISO 3166-2:VE) y 365 ciudades en `data/ve_geography.json`: capitales de estado y de municipio, poblados de 2.000 habitantes o más, y Puerto Ordaz y San Félix. Se arma con `tools/geografia/build_ve.py` a partir de `VE.zip` y `admin1CodesASCII.txt` de GeoNames (CC BY 4.0). **Sin códigos postales** (GeoNames no los publica): la ciudad se resuelve por nombre o coordenadas. `seed_geography.py` carga todos los `data/*_geography.json`. La usan los registros y las rutas de compañías venezolanas (4.18); los endpoints `/geo/*` asumen `US` si no se les pasa `country`
 - **`cities.zip_codes`** guarda los códigos postales de cada ciudad, así que la ciudad de una parada se resuelve por su zip. `name_normalized` unifica variantes ("Saint Petersburg" y "St. Petersburg", mayúsculas, acentos).
 - **`resolve_city()`** (en `main.py`) resuelve la ciudad de una parada en este orden: código postal, nombre de ciudad + estado, y por último la ciudad más cercana a lat/lng (hasta 40 km; compara contra el centro de cada lugar postal, así que cerca de un límite puede elegir el lugar vecino. El zip es lo confiable). Al guardar una parada nueva, una ciudad que no existe dentro de un estado conocido se crea sola.
 - **`route_details.city_id` y `warehouses.city_id`** apuntan a `cities`; los textos `city`/`state` se conservan y ahora se completan. La migración de datos dejó las 55 paradas existentes con ciudad (Orlando y Altamonte Springs).
@@ -333,6 +334,30 @@ El diccionario de datos se generaba con scripts que vivían en una carpeta tempo
 - **Qué sale solo y qué no**: columnas, tipos, PK/FK, nulabilidad y notas se leen de los modelos; las descripciones y la agrupación por dominio son texto escrito a mano
 - **El DFD** (`docs/dfd_muevo.html`, 14 procesos, 13 almacenes y la matriz proceso × almacén) se mantiene a mano: no se deriva del código, así que cada proceso nuevo hay que agregarlo en ese archivo y volver a publicarlo
 
+### 4.18 Varios países: URL propia por país — diciembre 2026 (migración `039_country_on_carriers`)
+- **URLs**: `/` es la página para elegir país; cada país tiene `/us`, `/ve` (presentación), `/<país>/register-warehouse`, `/<país>/register-transport` y `/<país>/login`. Las viejas `/register-*.html` redirigen a `/us/...`. `register-driver.html` no cambia de URL: el país sale de la empresa que invita
+- **`countries.py`** define lo que cambia por país (identificación fiscal EIN/RIF y su validación, DOT/MC, código postal, ejemplo de teléfono). Para sumar un país: agregarlo ahí y cargar su geografía; las rutas y formularios salen de esa tabla. `country.js` lo aplica en las páginas; endpoints públicos `/api/v1/public/countries|states|cities`
+- **El país se guarda** en las solicitudes y en la empresa que nace al aprobarlas (holding, compañía, warehouse, empresa de transporte). Las empresas de transporte y las solicitudes ganaron la columna `country` (lo existente quedó en `US`)
+- **Aislamiento**: un transportista solo ve, oferta y recibe avisos de rutas de compañías de su país, y un lote no se puede ofrecer a un transportista de otro. Las paradas se resuelven en la geografía del país de la compañía
+- **Venezuela**: RIF (letra + 9 dígitos), sin DOT/MC ni código postal; estado elegido de una lista y ciudad sugerida (se puede escribir otra)
+- **Verificado**: `test_paises.py` (base real: páginas, validaciones, registro y aprobación en VE, aislamiento entre países) y los formularios en el navegador
+- **Pendiente**: los portales internos siguen pensados para EE.UU. (libras y pies cúbicos, dólares sin bolívares, mapa centrado en Orlando, voseo); no se valida ningún documento venezolano más allá del formato del RIF
+
+### 4.19 Permisos en los endpoints de lotes — diciembre 2026
+- `GET /api/v1/batches/{id}` y `POST /api/v1/batches/{id}/offer` solo pedían haber iniciado sesión: cualquiera podía leer el detalle de un lote ajeno. Ahora exigen acceso a la compañía dueña (404 si no) y `batches.view` / `batches.approve`; ofrecer requiere además poder operar en la compañía
+- `POST .../items/{item}/respond` exige `routes.approve` para aceptar y `routes.cancel` para rechazar, igual que el portal transportista (un usuario de solo lectura podía hacer ambas)
+- **Verificado**: `test_lotes_permisos.py` (base real)
+
+### 4.20 Control de acceso en endpoints que solo pedían iniciar sesión — diciembre 2026
+- **Regla de rutas**: la ven la compañía dueña, el transportista asignado, sus conductores aprobados y Muevo; lo ajeno responde 404
+- **Conductor** (`accept`, `start`, `stops/{id}/complete`): aprobado, con la ruta en su lista y sin otro conductor asignado; la parada debe ser de esa ruta. Iniciar una ruta sin conductor lo deja asignado
+- **Administrar** (`notify-driver`, estado de incidencias): compañía con permiso para operar o transportista asignado, con `routes.edit` / `incidents.edit`
+- **Incidencias**: reportar exige participar en todo lo que se referencia; el listado muestra solo las propias y las de rutas visibles
+- **Plataforma** (`require_platform_admin`): crear y editar tipos de vehículo, catálogos de módulos/acciones/permisos/perfiles y perfiles de otros usuarios (del mismo holding)
+- **Mensajes**: solo usuarios de warehouse y Muevo. **Conductores cercanos**: un transportista ve su flota
+- Se corrigió de paso un error 500 al reportar incidencias cuando el transportista o la compañía tenía dos o más administradores
+- **Verificado**: `test_accesos.py` (base real). La app móvil (`muevo/`) solo usa `GET /routes`, ubicación y token push
+
 ---
 
 ## 5. Decisiones de UX relevantes
@@ -375,7 +400,10 @@ El diccionario de datos se generaba con scripts que vivían en una carpeta tempo
 - El administrador de una compañía registrada no puede invitar a su equipo: `/holding/users` exige ser super admin del holding. Falta un alta de usuarios a nivel compañía
 - `audit_logs` tiene 4 filas anteriores con hashes de contraseña en `changes`: decidir si se enmascaran (la auditoría es un registro inmutable, no se tocó)
 - Geografía: `warehouse.html` no expone todavía el agrupamiento por zona ni los selectores de país/estado/ciudad; `companies` y `transport_companies` siguen con ciudad y estado en texto libre
-- Portal admin: la sección "Tarifas" (dentro de `warehouse.html`) ya cubre el catálogo de tipos de servicio; falta gestión de tipos de vehículo y el resto de catálogos restantes
+- Venezuela: ya hay URL y registro por país (4.18); faltan los portales: unidades, bolívares, mapa, textos y documentos del transportista
+- `POST /api/v1/batches/{id}/offer` falla siempre (error 500): usa `BatchStatus.OFFERED`, que no existe. Ningún portal lo llama; decidir si se repara o se retira junto con `/api/v1/batches` y `.../respond`
+- **Seguridad, antes de publicar**: `/api/v1/dev/seed` y `/dev/seed-routes` no piden sesión y crean usuarios con contraseña conocida (incluido un admin de Muevo); `/ws/tracking/{canal}` entrega ubicaciones sin autenticar
+- **Seguridad**: un super-admin de un holding puede asignar y quitar perfiles a usuarios de otro; una cuenta sin perfil pasa cualquier `require_permission` (incluido `config.*`, que edita los tipos de servicio globales)
 - `admin.html` es una versión mínima: el backend ya soporta editar perfiles, crear y editar warehouses y asignar perfiles a usuarios (`/admin/users/profiles`), pero la pantalla todavía no los expone
 - Un conductor puede estar asignado a varias rutas a la vez: no hay validación de solapamiento de horarios (el modal solo deshabilita a quien ya está en una ruta en curso)
 - Los usuarios de transporte tienen un `HoldingUser` (sin acceso a ninguna company) solo para colgar su perfil; aparecen en el listado de usuarios del holding. Si molesta, la alternativa es una tabla de perfiles a nivel `User`

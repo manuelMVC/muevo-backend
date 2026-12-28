@@ -35,7 +35,8 @@ from typing import Optional, List
 
 import jwt
 from fastapi import Depends, FastAPI, HTTPException, status, WebSocket, WebSocketDisconnect, Header, Request
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, RedirectResponse
+from countries import COUNTRIES, DEFAULT_COUNTRY, normalize_tax_id
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
 import bcrypt as _bcrypt
@@ -293,6 +294,69 @@ def format_user(user: User) -> dict:
 # Permite acceder al portal warehouse desde la misma URL del backend (útil al
 # exponer todo con un solo túnel de ngrok). El archivo debe estar en la misma
 # carpeta que main.py.
+
+def _static_page(filename: str):
+    async def serve():
+        return FileResponse(filename, media_type="text/html")
+    return serve
+
+
+# Página principal (elegir país) y las páginas de cada país bajo su propia URL: /us, /ve.
+# El país lo lee cada página de su URL; la lista sale de countries.py.
+app.add_api_route("/", _static_page("home.html"), include_in_schema=False)
+for _country in COUNTRIES.values():
+    for _path, _file in (("", "country.html"), ("/register-warehouse", "register-warehouse.html"),
+                         ("/register-transport", "register-transport.html"), ("/login", "login.html")):
+        app.add_api_route(f"/{_country['slug']}{_path}", _static_page(_file), include_in_schema=False)
+
+
+@app.get("/country.js", include_in_schema=False)
+async def serve_country_js():
+    return FileResponse("country.js", media_type="text/javascript")
+
+
+@app.get("/api/v1/public/countries")
+async def public_countries():
+    return list(COUNTRIES.values())
+
+
+@app.get("/api/v1/public/states")
+async def public_states(country: str = DEFAULT_COUNTRY, db: Session = Depends(get_db)):
+    rows = db.execute(
+        select(State).join(Country).where(Country.iso2 == country.upper(), State.is_active == True)
+        .order_by(State.name)
+    ).scalars().all()
+    return [{"code": st.code, "name": st.name} for st in rows]
+
+
+@app.get("/api/v1/public/cities")
+async def public_cities(state: str, country: str = DEFAULT_COUNTRY, db: Session = Depends(get_db)):
+    """Nombres de ciudades de un estado, para sugerir en los formularios públicos."""
+    st = find_state(db, state, country)
+    if not st:
+        return []
+    return db.execute(
+        select(City.name).where(City.state_id == st.id, City.is_active == True).order_by(City.name)
+    ).scalars().all()
+
+
+def _country_config(iso2: str) -> dict:
+    cfg = COUNTRIES.get((iso2 or "").upper())
+    if not cfg:
+        raise HTTPException(status_code=422, detail="Muevo todavía no opera en ese país")
+    return cfg
+
+
+def _route_country(db: Session, company_id) -> str:
+    company = db.get(Company, company_id)
+    return (company.country if company else None) or DEFAULT_COUNTRY
+
+
+def _require_same_country(db: Session, route: "RouteHeader", tc: "TransportCompany") -> None:
+    """Las rutas de un país no existen para los transportistas de otro."""
+    if _route_country(db, route.company_id) != tc.country:
+        raise HTTPException(status_code=404, detail="Ruta no encontrada")
+
 
 @app.get("/login.html", include_in_schema=False)
 async def serve_login_portal():
@@ -635,14 +699,18 @@ async def get_nearby_drivers(
     current_user: User  = Depends(get_current_user),
     db:           Session = Depends(get_db),
 ):
-    """Devuelve conductores cercanos online."""
-    drivers = db.execute(
+    """Conductores online: un transportista ve los de su flota; Muevo, todos."""
+    query = (
         select(Driver, User)
         .join(User, Driver.user_id == User.id)
         .where(Driver.is_online == True)
         .where(Driver.is_approved == True)
-        .limit(10)
-    ).all()
+    )
+    if not is_muevo_admin(current_user):
+        tc = get_current_transport_company(current_user, db)
+        require_transport_permission(current_user, db, "fleet", "view")
+        query = query.where(Driver.transport_company_id == tc.id)
+    drivers = db.execute(query.limit(10)).all()
 
     result = []
     for driver, user in drivers:
@@ -818,7 +886,7 @@ async def get_route(
     db:           Session = Depends(get_db),
 ):
     header = db.get(RouteHeader, uuid.UUID(route_id))
-    if not header:
+    if not header or not _can_view_route(db, current_user, header):
         raise HTTPException(status_code=404, detail="Ruta no encontrada")
     return serialize_route_header(header)
 
@@ -829,17 +897,11 @@ async def accept_route(
     current_user: User    = Depends(get_current_user),
     db:           Session = Depends(get_db),
 ):
-    header = db.get(RouteHeader, uuid.UUID(route_id))
-    if not header:
-        raise HTTPException(status_code=404, detail="Ruta no encontrada")
+    driver = _require_approved_driver(db, current_user)
+    header = _route_for_driver(db, route_id, driver)
     if header.status != RouteStatus.PUBLISHED:
         raise HTTPException(status_code=400, detail="La ruta no está disponible")
 
-    driver = db.execute(
-        select(Driver).where(Driver.user_id == current_user.id)
-    ).scalar_one_or_none()
-    if not driver or not driver.is_approved:
-        raise HTTPException(status_code=403, detail="Tu cuenta todavía no fue aprobada por tu empresa")
     header.driver_id            = driver.id
     header.transport_company_id = driver.transport_company_id or header.transport_company_id
     # Solo pasar a ASSIGNED si efectivamente hay una empresa de transporte asociada
@@ -855,10 +917,10 @@ async def start_route(
     current_user: User    = Depends(get_current_user),
     db:           Session = Depends(get_db),
 ):
-    header = db.get(RouteHeader, uuid.UUID(route_id))
-    if not header:
-        raise HTTPException(status_code=404, detail="Ruta no encontrada")
+    driver = _require_approved_driver(db, current_user)
+    header = _route_for_driver(db, route_id, driver)
 
+    header.driver_id    = driver.id
     header.status       = RouteStatus.IN_PROGRESS
     header.actual_start  = datetime.utcnow()
     db.commit()
@@ -875,13 +937,11 @@ async def complete_stop(
     db:           Session = Depends(get_db),
 ):
     """Confirma la entrega en una parada (route_detail) con prueba de delivery."""
+    driver = _require_approved_driver(db, current_user)
+    header = _route_for_driver(db, route_id, driver)
     detail = db.get(RouteDetail, uuid.UUID(stop_id))
-    if not detail:
+    if not detail or detail.route_header_id != header.id:
         raise HTTPException(status_code=404, detail="Parada no encontrada")
-
-    driver = db.execute(
-        select(Driver).where(Driver.user_id == current_user.id)
-    ).scalar_one_or_none()
 
     # Actualizar estado de la parada
     detail.status       = StopStatus.COMPLETED
@@ -1069,6 +1129,7 @@ async def create_vehicle_type(
     current_user: User    = Depends(get_current_user),
     db:           Session = Depends(get_db),
 ):
+    require_platform_admin(current_user, db)
     existing = db.execute(
         select(VehicleTypeConfig).where(VehicleTypeConfig.code == data.code)
     ).scalar_one_or_none()
@@ -1094,6 +1155,7 @@ async def update_vehicle_type(
     current_user:    User    = Depends(get_current_user),
     db:              Session = Depends(get_db),
 ):
+    require_platform_admin(current_user, db)
     vt = db.get(VehicleTypeConfig, uuid.UUID(vehicle_type_id))
     if not vt:
         raise HTTPException(status_code=404, detail="Tipo de vehículo no encontrado")
@@ -1397,10 +1459,11 @@ async def notify_transport_company(
 
 
 async def notify_all_active_transport_companies(
-    db: Session, type: str, title: str, body: str,
+    db: Session, country: str, type: str, title: str, body: str,
     entity_type: Optional[str] = None, entity_id: Optional[uuid.UUID] = None,
 ) -> None:
-    tc_ids = db.execute(select(TransportCompany.id).where(TransportCompany.is_active == True)).scalars().all()
+    tc_ids = db.execute(select(TransportCompany.id).where(
+        TransportCompany.is_active == True, TransportCompany.country == country)).scalars().all()
     for tc_id in tc_ids:
         await notify_transport_company(db, tc_id, type, title, body, entity_type, entity_id)
 
@@ -2131,6 +2194,7 @@ async def list_modules(
     current_user: User    = Depends(get_current_user),
     db:           Session = Depends(get_db),
 ):
+    require_platform_admin(current_user, db)
     mods = db.execute(select(Module).order_by(Module.sort_order)).scalars().all()
     return [{"id": str(m.id), "code": m.code, "name": m.name,
              "description": m.description} for m in mods]
@@ -2141,6 +2205,7 @@ async def list_actions(
     current_user: User    = Depends(get_current_user),
     db:           Session = Depends(get_db),
 ):
+    require_platform_admin(current_user, db)
     acts = db.execute(select(Action).order_by(Action.sort_order)).scalars().all()
     return [{"id": str(a.id), "code": a.code, "name": a.name,
              "description": a.description} for a in acts]
@@ -2151,6 +2216,7 @@ async def list_permissions(
     current_user: User    = Depends(get_current_user),
     db:           Session = Depends(get_db),
 ):
+    require_platform_admin(current_user, db)
     perms = db.execute(select(Permission).where(Permission.is_active == True)).scalars().all()
     return [{
         "id": str(p.id), "code": p.code, "name": p.name,
@@ -2244,6 +2310,7 @@ async def list_profiles(
     current_user: User    = Depends(get_current_user),
     db:           Session = Depends(get_db),
 ):
+    require_platform_admin(current_user, db)
     profiles = db.execute(select(Profile).order_by(Profile.name)).scalars().all()
     return [serialize_profile(p, db) for p in profiles]
 
@@ -2322,7 +2389,7 @@ class CompanyCreate(BaseModel):
     contact_phone:      Optional[str] = None
     city:               Optional[str] = None
     state:              Optional[str] = None
-    country:            str = "US"
+    country:            Optional[str] = None     # None = el del holding
     allowed_modes:      list[str] = []
     payment_terms_days: int = 30
     max_csv_rows:          Optional[int] = Field(None, ge=1)
@@ -2400,7 +2467,8 @@ async def admin_create_company(
         id=uuid.uuid4(), holding_id=holding_id,
         name=data.name, industry=data.industry,
         contact_email=data.contact_email,
-        city=data.city, state=data.state, country=data.country,
+        city=data.city, state=data.state,
+        country=data.country or db.get(Holding, holding_id).country,
         allowed_modes=_validate_service_codes(db, data.allowed_modes) if data.allowed_modes else [],
         payment_terms_days=data.payment_terms_days,
         is_primary_company=False,
@@ -2517,7 +2585,7 @@ async def admin_create_warehouse(
         raise HTTPException(status_code=400, detail=f"Ya existe un warehouse con código '{data.code}' en esta compañía")
 
     wh = Warehouse(
-        id=uuid.uuid4(), company_id=uuid.UUID(company_id),
+        id=uuid.uuid4(), company_id=uuid.UUID(company_id), country=company.country,
         code=data.code, name=data.name,
         address_line1=data.address_line1, city=data.city, state=data.state,
         docks_count=data.docks_count,
@@ -2576,6 +2644,13 @@ async def get_user_profiles(
     db:              Session = Depends(get_db),
 ):
     """Lista los perfiles asignados a un usuario del holding."""
+    # Cada uno ve los suyos; los ajenos, Muevo o el super-admin del mismo holding
+    target = db.get(HoldingUser, uuid.UUID(holding_user_id))
+    if not target or target.user_id != current_user.id:
+        require_platform_admin(current_user, db)
+        if not is_muevo_admin(current_user) and (
+                not target or target.holding_id != get_current_holding_user(current_user, db).holding_id):
+            raise HTTPException(status_code=404, detail="Usuario no encontrado")
     assignments = db.execute(
         select(HoldingUserProfile).where(
             HoldingUserProfile.holding_user_id == uuid.UUID(holding_user_id)
@@ -3495,6 +3570,8 @@ async def list_message_templates(
     db:           Session = Depends(get_db),
 ):
     """Catálogo de mensajes — solo activos por default, all=true incluye inactivos."""
+    if not _can_read_messages(db, current_user):
+        raise HTTPException(status_code=403, detail="Sin acceso al catálogo de mensajes")
     query = select(MessageTemplate)
     if not all:
         query = query.where(MessageTemplate.is_active == True)
@@ -3554,6 +3631,8 @@ async def render_message_template_endpoint(
     db:           Session = Depends(get_db),
 ):
     """Devuelve el texto de un mensaje con sus variables sustituidas por `context`."""
+    if not _can_read_messages(db, current_user):
+        raise HTTPException(status_code=403, detail="Sin acceso al catálogo de mensajes")
     t = db.get(MessageTemplate, uuid.UUID(message_id))
     if not t:
         raise HTTPException(status_code=404, detail="Mensaje no encontrado")
@@ -3848,7 +3927,8 @@ async def transport_marketplace(
     """
     tc = get_current_transport_company(current_user, db)
     routes = db.execute(
-        select(RouteHeader).where(RouteHeader.negotiation_status == NegotiationStatus.SUGGESTED)
+        select(RouteHeader).join(Company, Company.id == RouteHeader.company_id)
+        .where(RouteHeader.negotiation_status == NegotiationStatus.SUGGESTED, Company.country == tc.country)
         .order_by(RouteHeader.created_at.desc())
     ).scalars().all()
 
@@ -3884,6 +3964,7 @@ async def transport_route_negotiation(
     route = db.get(RouteHeader, uuid.UUID(route_id))
     if not route:
         raise HTTPException(status_code=404, detail="Ruta no encontrada")
+    _require_same_country(db, route, tc)
     negotiation = serialize_negotiation(route, db)
     negotiation["threads"] = [t for t in negotiation["threads"] if t["transport_company_id"] == str(tc.id)]
     return negotiation
@@ -3901,6 +3982,7 @@ async def transport_counter_offer(
     require_transport_permission(current_user, db, "pricing", "create")
     route = db.get(RouteHeader, uuid.UUID(route_id))
     _require_open_marketplace_route(route)
+    _require_same_country(db, route, tc)
 
     prev = db.execute(
         select(RoutePriceOffer).where(
@@ -3943,6 +4025,7 @@ async def transport_accept_price(
     require_transport_permission(current_user, db, "pricing", "create")
     route = db.get(RouteHeader, uuid.UUID(route_id))
     _require_open_marketplace_route(route)
+    _require_same_country(db, route, tc)
 
     current_ask = route.suggested_price
     if not current_ask:
@@ -4164,7 +4247,7 @@ def resolve_city(
     st = find_state(db, state, country)
 
     zip5 = re.sub(r"\D", "", zip_code or "")[:5]
-    if len(zip5) == 5:
+    if len(zip5) == 5 and country.upper() == "US":
         query = select(City).where(City.zip_codes.any(zip5))
         if st:
             found = db.execute(query.where(City.state_id == st.id)).scalars().first()
@@ -4453,7 +4536,7 @@ async def plan_batch(
     # Zona de cada parada: se informa siempre que se pueda y se usa para agrupar si se pidió
     cities_by_temp = {
         s.temp_id: resolve_city(db, zip_code=s.codigo_postal, city=s.ciudad, state=s.estado,
-                                lat=s.lat, lng=s.lng)
+                                lat=s.lat, lng=s.lng, country=company.country or DEFAULT_COUNTRY)
         for s in stops
     }
 
@@ -4520,8 +4603,10 @@ def _create_route_detail(db: Session, route_header_id, seq: int, stop: dict, eta
         if items_data else stop.get("valor_declarado", 0)
     )
 
+    header = db.get(RouteHeader, route_header_id)
     geo_city = resolve_city(
-        db, zip_code=stop.get("codigo_postal"), city=stop.get("ciudad"), state=stop.get("estado"),
+        db, country=_route_country(db, header.company_id) if header else DEFAULT_COUNTRY,
+        zip_code=stop.get("codigo_postal"), city=stop.get("ciudad"), state=stop.get("estado"),
         lat=stop.get("lat"), lng=stop.get("lng"), create=True,
     )
 
@@ -4716,6 +4801,18 @@ async def confirm_batch(
 # así que "borrar una ruta del lote" es borrarla por completo, no desvincularla.
 # Todo esto solo se permite mientras el lote está en draft — una vez aprobado
 # ya se ofertó a transporte y queda fijo.
+
+def _require_batch_access(
+    db: Session, batch_id: str, current_user: User, action: str, need_operate: bool = False,
+) -> "RouteBatch":
+    """Lote de una compañía a la que el usuario tiene acceso y con el permiso 'batches.{action}'.
+    Un lote ajeno responde 404, igual que uno que no existe."""
+    batch = db.get(RouteBatch, uuid.UUID(batch_id))
+    if not batch or not _user_has_company_access(db, current_user, batch.company_id, need_operate=need_operate):
+        raise HTTPException(status_code=404, detail="Lote no encontrado")
+    require_permission(current_user, db, "batches", action, batch.company_id)
+    return batch
+
 
 def _require_draft_batch_access(db: Session, batch_id, current_user: User) -> "RouteBatch":
     """Verifica que el usuario administre la company dueña del lote y que el lote esté en draft."""
@@ -5369,11 +5466,14 @@ async def offer_batch(
     db:           Session = Depends(get_db),
 ):
     """Ofrece el lote a una empresa de transporte específica."""
-    batch = db.get(RouteBatch, uuid.UUID(batch_id))
-    if not batch or batch.status not in (BatchStatus.DRAFT, BatchStatus.PARTIALLY_ACCEPTED):
+    batch = _require_batch_access(db, batch_id, current_user, "approve", need_operate=True)
+    if batch.status not in (BatchStatus.DRAFT, BatchStatus.PARTIALLY_ACCEPTED):
         raise HTTPException(status_code=400, detail="Lote no disponible para ofrecer")
 
     tc_id = uuid.UUID(data.transport_company_id)
+    carrier = db.get(TransportCompany, tc_id)
+    if not carrier or carrier.country != _route_country(db, batch.company_id):
+        raise HTTPException(status_code=400, detail="Esa empresa de transporte no opera en el país de la compañía")
     # Asignar solo los ítems que siguen pendientes / rechazados
     pending_items = db.execute(
         select(RouteBatchItem).where(
@@ -5421,6 +5521,11 @@ async def respond_batch_item(
 ):
     """La empresa de transporte acepta o rechaza un ítem individual del lote."""
     tc = get_current_transport_company(current_user, db)
+    # Mismos permisos que aceptar o rechazar una ruta suelta desde el portal transportista
+    permission = {"accept": "approve", "reject": "cancel"}.get(data.action)
+    if not permission:
+        raise HTTPException(status_code=400, detail="Acción inválida — usa 'accept' o 'reject'")
+    require_transport_permission(current_user, db, "routes", permission)
     item = db.get(RouteBatchItem, uuid.UUID(item_id))
 
     if not item or str(item.batch_id) != batch_id:
@@ -5442,13 +5547,11 @@ async def respond_batch_item(
         item.assigned_at = datetime.utcnow()
         route.status = RouteStatus.ASSIGNED
 
-    elif data.action == "reject":
+    else:
         item.status = BatchItemStatus.REJECTED
         route.transport_company_id = None
         route.status = RouteStatus.PUBLISHED
         tc.rejected_routes = (tc.rejected_routes or 0) + 1
-    else:
-        raise HTTPException(status_code=400, detail="Acción inválida — usa 'accept' o 'reject'")
 
     if data.action == "accept":
         await notify_company_admins(
@@ -5561,7 +5664,7 @@ async def change_batch_status(
                 newly_opened += 1
         if newly_opened > 0:
             await notify_all_active_transport_companies(
-                db, "marketplace_opened",
+                db, _route_country(db, batch.company_id), "marketplace_opened",
                 f"{newly_opened} ruta{'s' if newly_opened != 1 else ''} nueva{'s' if newly_opened != 1 else ''} disponible{'s' if newly_opened != 1 else ''} para pujar",
                 f"El lote {batch.batch_number} fue aprobado — {newly_opened} de sus rutas están abiertas a ofertas.",
                 entity_type="route_batch", entity_id=batch.id,
@@ -5623,9 +5726,7 @@ async def get_batch(
     db:           Session = Depends(get_db),
 ):
     """Detalle completo de un lote con todos sus ítems."""
-    batch = db.get(RouteBatch, uuid.UUID(batch_id))
-    if not batch:
-        raise HTTPException(status_code=404, detail="Lote no encontrado")
+    batch = _require_batch_access(db, batch_id, current_user, "view")
 
     items = []
     for item in batch.items:
@@ -5728,6 +5829,10 @@ async def report_incident(
     elif db.execute(select(TransportCompanyAdmin).where(TransportCompanyAdmin.user_id == current_user.id)).scalar_one_or_none():
         reporter_role = ReporterRole.TRANSPORT_ADMIN
 
+    # Todo lo que referencie debe ser de una ruta en la que participa
+    for route in _incident_routes(db, data.route_header_id, data.route_detail_id, data.batch_item_id):
+        _require_route_action(db, current_user, route, "incidents", "create", allow_driver=True)
+
     incident_type = db.get(IncidentType, uuid.UUID(data.incident_type_id))
     if not incident_type:
         raise HTTPException(status_code=404, detail="Tipo de incidencia no encontrado")
@@ -5763,20 +5868,6 @@ async def report_incident(
                 driver = db.get(Driver, route.driver_id)
                 if driver and driver.stripe_account_id:  # token guardado aquí por ahora
                     push_tokens.append(driver.stripe_account_id)
-            # Admin warehouse
-            wh_admin = db.execute(
-                select(CompanyAdmin).where(CompanyAdmin.company_id == route.company_id)
-            ).scalar_one_or_none()
-            if wh_admin:
-                wh_user = db.get(User, wh_admin.user_id)
-                # TC admin
-            if route.transport_company_id:
-                tc_admin = db.execute(
-                    select(TransportCompanyAdmin).where(TransportCompanyAdmin.transport_company_id == route.transport_company_id)
-                ).scalar_one_or_none()
-                if tc_admin:
-                    tc_user = db.get(User, tc_admin.user_id)
-
             # Fire and forget push notifications
             for token in push_tokens:
                 try:
@@ -5827,6 +5918,9 @@ async def update_incident_status(
     incident = db.get(Incident, uuid.UUID(incident_id))
     if not incident:
         raise HTTPException(status_code=404, detail="Incidencia no encontrada")
+    routes = _incident_routes(db, incident.route_header_id, incident.route_detail_id, incident.batch_item_id)
+    _require_route_action(db, current_user, next((r for r in routes if r), None), "incidents", "edit",
+                          not_found="Incidencia no encontrada")
 
     valid_transitions = {
         "open":         ["under_review"],
@@ -5876,6 +5970,14 @@ async def list_incidents(
         query = query.where(Incident.status == IncidentStatus(status))
 
     incidents = db.execute(query).scalars().all()
+    if not is_muevo_admin(current_user):
+        # Las que reportó el usuario y las de rutas que puede ver
+        incidents = [
+            i for i in incidents
+            if i.reported_by_user_id == current_user.id or any(
+                r and _can_view_route(db, current_user, r)
+                for r in _incident_routes(db, i.route_header_id, i.route_detail_id, i.batch_item_id))
+        ]
     result = []
     for inc in incidents:
         itype = db.get(IncidentType, inc.incident_type_id)
@@ -6753,6 +6855,104 @@ def _user_has_company_access(db: Session, user: User, company_id, need_operate: 
     return bool(access and (not need_operate or access.can_operate or access.is_admin))
 
 
+# ─── Acceso a rutas ──────────────────────────────────────────────────────────
+# Una ruta la ven la compañía dueña, el transportista asignado, sus conductores aprobados y Muevo.
+# Un recurso ajeno responde 404, igual que uno que no existe.
+
+def _approved_driver(db: Session, user: User) -> Optional[Driver]:
+    driver = db.execute(select(Driver).where(Driver.user_id == user.id)).scalar_one_or_none()
+    return driver if driver and driver.is_approved else None
+
+
+def _is_transport_admin(db: Session, user: User, transport_company_id) -> bool:
+    if not transport_company_id:
+        return False
+    return db.execute(select(TransportCompanyAdmin.id).where(
+        TransportCompanyAdmin.user_id == user.id,
+        TransportCompanyAdmin.transport_company_id == transport_company_id)).first() is not None
+
+
+def _driver_sees_route(driver: Optional[Driver], header: RouteHeader) -> bool:
+    """Mismo alcance que la lista de GET /api/v1/routes."""
+    if not driver:
+        return False
+    if header.driver_id == driver.id:
+        return True
+    if driver.transport_company_id:
+        return header.transport_company_id == driver.transport_company_id
+    return header.dispatched_by == driver.user_id
+
+
+def _can_view_route(db: Session, user: User, header: RouteHeader) -> bool:
+    return (is_muevo_admin(user)
+            or _user_has_company_access(db, user, header.company_id)
+            or _is_transport_admin(db, user, header.transport_company_id)
+            or _driver_sees_route(_approved_driver(db, user), header))
+
+
+def _require_route_action(
+    db: Session, user: User, header: Optional[RouteHeader], module: str, action: str,
+    allow_driver: bool = False, not_found: str = "Ruta no encontrada",
+) -> None:
+    """Para modificar algo de una ruta: la compañía (pudiendo operar) o el transportista, ambos con
+    el permiso '{module}.{action}'; Muevo; y los conductores de la ruta si allow_driver."""
+    if is_muevo_admin(user):
+        return
+    if header:
+        if allow_driver and _driver_sees_route(_approved_driver(db, user), header):
+            return
+        if _user_has_company_access(db, user, header.company_id, need_operate=True):
+            require_permission(user, db, module, action, header.company_id)
+            return
+        if _is_transport_admin(db, user, header.transport_company_id):
+            require_transport_permission(user, db, module, action)
+            return
+    raise HTTPException(status_code=404, detail=not_found)
+
+
+def _require_approved_driver(db: Session, user: User) -> Driver:
+    driver = db.execute(select(Driver).where(Driver.user_id == user.id)).scalar_one_or_none()
+    if not driver:
+        raise HTTPException(status_code=403, detail="Solo un conductor puede hacer esto")
+    if not driver.is_approved:
+        raise HTTPException(status_code=403, detail="Tu cuenta todavía no fue aprobada por tu empresa")
+    return driver
+
+
+def _route_for_driver(db: Session, route_id: str, driver: Driver) -> RouteHeader:
+    """Ruta que este conductor puede tomar o ejecutar: una de su lista y sin otro conductor asignado."""
+    header = db.get(RouteHeader, uuid.UUID(route_id))
+    if not header or not _driver_sees_route(driver, header):
+        raise HTTPException(status_code=404, detail="Ruta no encontrada")
+    if header.driver_id and header.driver_id != driver.id:
+        raise HTTPException(status_code=403, detail="La ruta está asignada a otro conductor")
+    return header
+
+
+def _incident_routes(db: Session, route_header_id, route_detail_id, batch_item_id) -> list:
+    """Rutas a las que apunta una incidencia por cada referencia que trae (None si no existe)."""
+    route_ids = []
+    if route_header_id:
+        route_ids.append(uuid.UUID(str(route_header_id)))
+    if route_detail_id:
+        detail = db.get(RouteDetail, uuid.UUID(str(route_detail_id)))
+        route_ids.append(detail.route_header_id if detail else None)
+    if batch_item_id:
+        item = db.get(RouteBatchItem, uuid.UUID(str(batch_item_id)))
+        route_ids.append(item.route_header_id if item else None)
+    return [db.get(RouteHeader, r) if r else None for r in route_ids]
+
+
+def _can_read_messages(db: Session, user: User) -> bool:
+    """El catálogo de mensajes es del portal warehouse (y de Muevo)."""
+    if is_muevo_admin(user) or _is_warehouse_user(db, user):
+        return True
+    return db.execute(
+        select(Company.id).join(HoldingUser, HoldingUser.holding_id == Company.holding_id)
+        .where(HoldingUser.user_id == user.id, HoldingUser.is_active == True, HoldingUser.is_super_admin == True)
+    ).first() is not None
+
+
 # ─── Registro de empresas de transporte ──────────────────────────────────────
 # Formulario público -> solicitud pendiente -> un admin de Muevo aprueba o rechaza.
 
@@ -6775,9 +6975,10 @@ def _enforce_register_rate_limit(request: Request, bucket: str = "register", lim
 
 
 class TransportRegisterRequest(BaseModel):
+    country:                 str = DEFAULT_COUNTRY
     company_name:            str = Field(min_length=2, max_length=255)
     legal_name:              str = Field(min_length=2, max_length=255)
-    tax_id:                  str = Field(min_length=9, max_length=20)     # EIN
+    tax_id:                  str = Field(min_length=9, max_length=20)     # EIN o RIF
     dot_number:              Optional[str] = Field(None, max_length=30)
     mc_number:               Optional[str] = Field(None, max_length=30)
     insurance_policy_number: str = Field(min_length=3, max_length=100)
@@ -6789,7 +6990,7 @@ class TransportRegisterRequest(BaseModel):
     contact_phone:           str = Field(min_length=7, max_length=30)
     address_line1:           Optional[str] = Field(None, max_length=255)
     city:                    str = Field(min_length=2, max_length=100)
-    state:                   str = Field(min_length=2, max_length=50)     # código (FL) o nombre
+    state:                   str = Field(min_length=1, max_length=50)     # código (FL, G) o nombre
     zip_code:                Optional[str] = Field(None, max_length=20)
     admin_full_name:         str = Field(min_length=2, max_length=255)
     admin_email:             str = Field(max_length=255)
@@ -6806,7 +7007,7 @@ def _normalize_ein(value: str) -> str:
 
 def _serialize_application(a: "TransportApplication") -> dict:
     return {
-        "id": str(a.id), "status": a.status,
+        "id": str(a.id), "status": a.status, "country": a.country,
         "company_name": a.company_name, "legal_name": a.legal_name, "tax_id": a.tax_id,
         "dot_number": a.dot_number, "mc_number": a.mc_number,
         "insurance_policy_number": a.insurance_policy_number,
@@ -6824,7 +7025,7 @@ def _serialize_application(a: "TransportApplication") -> dict:
 
 @app.get("/register-transport.html", include_in_schema=False)
 async def serve_register_transport():
-    return FileResponse("register-transport.html", media_type="text/html")
+    return RedirectResponse("/us/register-transport")
 
 
 @app.post("/api/v1/transport/register", status_code=201)
@@ -6836,13 +7037,16 @@ async def register_transport_company(
     """Solicitud pública de registro de una empresa de transporte. Queda pendiente de aprobación."""
     _enforce_register_rate_limit(request)
 
+    cfg = _country_config(data.country)
     if not _EMAIL_RE.match(data.admin_email) or not _EMAIL_RE.match(data.contact_email):
-        raise HTTPException(status_code=422, detail="Revisá los correos: el formato no es válido")
-    ein = _normalize_ein(data.tax_id)
-    if len(ein) != 9:
-        raise HTTPException(status_code=422, detail="El EIN debe tener 9 dígitos (ej. 12-3456789)")
-    if not (data.dot_number or "").strip() and not (data.mc_number or "").strip():
-        raise HTTPException(status_code=422, detail="Indicá al menos el número DOT o el MC")
+        raise HTTPException(status_code=422, detail="Revisa los correos: el formato no es válido")
+    ein = normalize_tax_id(cfg["iso2"], data.tax_id)
+    if not ein:
+        raise HTTPException(status_code=422, detail=cfg["tax_error"])
+    if not cfg["carrier_ids"]:
+        data.dot_number = data.mc_number = None
+    elif not (data.dot_number or "").strip() and not (data.mc_number or "").strip():
+        raise HTTPException(status_code=422, detail="Indica al menos el número DOT o el MC")
     modes = [m.lower() for m in data.service_modes]
     if not set(modes) <= _VALID_SERVICE_MODES:
         raise HTTPException(status_code=422, detail="Tipo de servicio no válido")
@@ -6852,9 +7056,9 @@ async def register_transport_company(
         raise HTTPException(status_code=422, detail="Fecha de vencimiento del seguro no válida")
     if expires.date() <= datetime.utcnow().date():
         raise HTTPException(status_code=422, detail="El seguro está vencido o vence hoy")
-    st = find_state(db, data.state)
+    st = find_state(db, data.state, cfg["iso2"])
     if not st:
-        raise HTTPException(status_code=422, detail="Estado no reconocido: usá el código de dos letras (ej. FL)")
+        raise HTTPException(status_code=422, detail=f"Estado no reconocido en {cfg['name']}: elige uno de la lista")
 
     email = data.admin_email.strip().lower()
     dup_user = db.execute(select(User.id).where(func.lower(User.email) == email)).first()
@@ -6864,10 +7068,10 @@ async def register_transport_company(
         or db.execute(select(TransportApplication.id).where(
             TransportApplication.tax_id == ein, TransportApplication.status.in_(["pending", "approved"]))).first()
     if dup_user or dup_app or dup_tax:
-        raise HTTPException(status_code=409, detail="Ya existe una cuenta o una solicitud con ese correo o ese EIN. Si es tuya, contactá a soporte.")
+        raise HTTPException(status_code=409, detail=f"Ya existe una cuenta o una solicitud con ese correo o ese {cfg['tax_label']}. Si es tuya, contacta a soporte.")
 
     application = TransportApplication(
-        id=uuid.uuid4(), status="pending",
+        id=uuid.uuid4(), status="pending", country=cfg["iso2"],
         company_name=data.company_name.strip(), legal_name=data.legal_name.strip(), tax_id=ein,
         dot_number=(data.dot_number or "").strip() or None, mc_number=(data.mc_number or "").strip() or None,
         insurance_policy_number=data.insurance_policy_number.strip(), insurance_expires=expires,
@@ -6894,7 +7098,8 @@ async def register_transport_company(
         email, "Recibimos tu solicitud de registro en Muevo",
         email_html("Recibimos tu solicitud", [
             f"Hola {_h(application.admin_full_name)}, recibimos la solicitud de {_h(application.company_name)}.",
-            "Vamos a verificar tu DOT/MC y tu seguro. Te avisamos por este correo cuando esté aprobada.",
+            ("Vamos a verificar tu DOT/MC y tu seguro. " if cfg["carrier_ids"] else "Vamos a verificar tu RIF y tu seguro. ")
+            + "Te avisamos por este correo cuando esté aprobada.",
         ]),
     )
     return {"status": "pending", "id": str(application.id),
@@ -6930,7 +7135,7 @@ async def approve_transport_application(
     if db.execute(select(User.id).where(func.lower(User.email) == a.admin_email.lower())).first():
         raise HTTPException(status_code=409, detail="Ya existe un usuario con el correo del solicitante")
     if db.execute(select(TransportCompany.id).where(TransportCompany.tax_id == a.tax_id)).first():
-        raise HTTPException(status_code=409, detail="Ya existe una empresa de transporte con ese EIN")
+        raise HTTPException(status_code=409, detail="Ya existe una empresa de transporte con esa identificación fiscal")
     holding = db.execute(select(Holding)).scalars().first()
     profile = db.execute(select(Profile).where(Profile.code == "transport_admin")).scalar_one_or_none()
     if not holding or not profile:
@@ -6941,7 +7146,7 @@ async def approve_transport_application(
         id=uuid.uuid4(), name=a.company_name, legal_name=a.legal_name, tax_id=a.tax_id,
         dot_number=a.dot_number, mc_number=a.mc_number,
         insurance_policy_number=a.insurance_policy_number, insurance_expires=a.insurance_expires,
-        is_verified=True, verified_at=now, verified_by=current_user.id,
+        country=a.country, is_verified=True, verified_at=now, verified_by=current_user.id,
         contact_name=a.contact_name, contact_email=a.contact_email, contact_phone=a.contact_phone,
         address_line1=a.address_line1, city=a.city, state=a.state, zip_code=a.zip_code,
         service_modes=a.service_modes or [], is_active=True,
@@ -6970,7 +7175,7 @@ async def approve_transport_application(
         a.admin_email, "Tu empresa fue aprobada en Muevo",
         email_html("¡Tu empresa fue aprobada!", [
             f"{_h(a.company_name)} ya está verificada en Muevo.",
-            f"Ingresá con {_h(a.admin_email)} y la contraseña que elegiste al registrarte, en /login.html.",
+            f"Ingresá con {_h(a.admin_email)} y la contraseña que elegiste al registrarte, en /{COUNTRIES[a.country]['slug']}/login.",
         ]),
     )
     return {"status": "approved", "transport_company_id": str(tc.id), "user_id": str(user.id)}
@@ -7007,6 +7212,7 @@ async def reject_transport_application(
 # Formulario público -> solicitud pendiente -> un admin de Muevo aprueba o rechaza.
 
 class WarehouseRegisterRequest(BaseModel):
+    country:                 str = DEFAULT_COUNTRY
     company_name:            str = Field(min_length=2, max_length=255)
     legal_name:              str = Field(min_length=2, max_length=255)
     tax_id:                  str = Field(min_length=9, max_length=20)     # EIN
@@ -7018,12 +7224,12 @@ class WarehouseRegisterRequest(BaseModel):
     contact_phone:           str = Field(min_length=7, max_length=30)
     address_line1:           str = Field(min_length=3, max_length=255)
     city:                    str = Field(min_length=2, max_length=100)
-    state:                   str = Field(min_length=2, max_length=50)
+    state:                   str = Field(min_length=1, max_length=50)
     zip_code:                Optional[str] = Field(None, max_length=20)
     warehouse_name:          str = Field(min_length=2, max_length=255)
     warehouse_address_line1: str = Field(min_length=3, max_length=255)
     warehouse_city:          str = Field(min_length=2, max_length=100)
-    warehouse_state:         str = Field(min_length=2, max_length=50)
+    warehouse_state:         str = Field(min_length=1, max_length=50)
     warehouse_zip_code:      Optional[str] = Field(None, max_length=20)
     warehouse_docks_count:   int = Field(1, ge=1, le=500)
     admin_full_name:         str = Field(min_length=2, max_length=255)
@@ -7033,7 +7239,7 @@ class WarehouseRegisterRequest(BaseModel):
 
 def _serialize_company_application(a: "CompanyApplication") -> dict:
     return {
-        "id": str(a.id), "status": a.status,
+        "id": str(a.id), "status": a.status, "country": a.country,
         "company_name": a.company_name, "legal_name": a.legal_name, "tax_id": a.tax_id, "industry": a.industry,
         "service_types": a.allowed_modes or [], "estimated_monthly_stops": a.estimated_monthly_stops,
         "contact_name": a.contact_name, "contact_email": a.contact_email, "contact_phone": a.contact_phone,
@@ -7051,7 +7257,7 @@ def _serialize_company_application(a: "CompanyApplication") -> dict:
 
 @app.get("/register-warehouse.html", include_in_schema=False)
 async def serve_register_warehouse():
-    return FileResponse("register-warehouse.html", media_type="text/html")
+    return RedirectResponse("/us/register-warehouse")
 
 
 @app.post("/api/v1/warehouse/register", status_code=201)
@@ -7063,18 +7269,19 @@ async def register_warehouse_company(
     """Solicitud pública de registro de un warehouse (compañía cliente). Queda pendiente de aprobación."""
     _enforce_register_rate_limit(request)
 
+    cfg = _country_config(data.country)
     if not _EMAIL_RE.match(data.admin_email) or not _EMAIL_RE.match(data.contact_email):
-        raise HTTPException(status_code=422, detail="Revisá los correos: el formato no es válido")
-    ein = _normalize_ein(data.tax_id)
-    if len(ein) != 9:
-        raise HTTPException(status_code=422, detail="El EIN debe tener 9 dígitos (ej. 12-3456789)")
+        raise HTTPException(status_code=422, detail="Revisa los correos: el formato no es válido")
+    ein = normalize_tax_id(cfg["iso2"], data.tax_id)
+    if not ein:
+        raise HTTPException(status_code=422, detail=cfg["tax_error"])
     modes = _validate_service_codes(db, data.service_types)
     if not modes:
-        raise HTTPException(status_code=422, detail="Elegí al menos un tipo de servicio")
-    st = find_state(db, data.state)
-    wh_st = find_state(db, data.warehouse_state)
+        raise HTTPException(status_code=422, detail="Elige al menos un tipo de servicio")
+    st = find_state(db, data.state, cfg["iso2"])
+    wh_st = find_state(db, data.warehouse_state, cfg["iso2"])
     if not st or not wh_st:
-        raise HTTPException(status_code=422, detail="Estado no reconocido: usá el código de dos letras (ej. FL)")
+        raise HTTPException(status_code=422, detail=f"Estado no reconocido en {cfg['name']}: elige uno de la lista")
 
     email = data.admin_email.strip().lower()
     dup_user = db.execute(select(User.id).where(func.lower(User.email) == email)).first()
@@ -7084,10 +7291,10 @@ async def register_warehouse_company(
         or db.execute(select(CompanyApplication.id).where(
             CompanyApplication.tax_id == ein, CompanyApplication.status.in_(["pending", "approved"]))).first()
     if dup_user or dup_app or dup_tax:
-        raise HTTPException(status_code=409, detail="Ya existe una cuenta o una solicitud con ese correo o ese EIN. Si es tuya, contactá a soporte.")
+        raise HTTPException(status_code=409, detail=f"Ya existe una cuenta o una solicitud con ese correo o ese {cfg['tax_label']}. Si es tuya, contacta a soporte.")
 
     application = CompanyApplication(
-        id=uuid.uuid4(), status="pending",
+        id=uuid.uuid4(), status="pending", country=cfg["iso2"],
         company_name=data.company_name.strip(), legal_name=data.legal_name.strip(), tax_id=ein,
         industry=(data.industry or "").strip() or None, allowed_modes=modes,
         estimated_monthly_stops=data.estimated_monthly_stops,
@@ -7158,7 +7365,7 @@ async def approve_company_application(
         raise HTTPException(status_code=409, detail="Ya existe un usuario con el correo del solicitante")
     if db.execute(select(Company.id).where(Company.tax_id == a.tax_id)).first() \
             or db.execute(select(Holding.id).where(Holding.tax_id == a.tax_id)).first():
-        raise HTTPException(status_code=409, detail="Ya existe una compañía con ese EIN")
+        raise HTTPException(status_code=409, detail="Ya existe una compañía con esa identificación fiscal")
     profile = db.execute(select(Profile).where(Profile.code == "company_admin")).scalar_one_or_none()
     if not profile:
         raise HTTPException(status_code=500, detail="Falta el perfil company_admin (corré seed_security_extensions.py)")
@@ -7168,7 +7375,7 @@ async def approve_company_application(
         id=uuid.uuid4(), name=a.company_name, legal_name=a.legal_name, tax_id=a.tax_id,
         holding_type="single_entity", billing_mode="per_company", billing_email=a.contact_email,
         primary_contact_name=a.contact_name, primary_contact_email=a.contact_email,
-        primary_contact_phone=a.contact_phone, industry=a.industry, country="US",
+        primary_contact_phone=a.contact_phone, industry=a.industry, country=a.country,
         default_allowed_modes=a.allowed_modes or [], is_active=True,
     )
     db.add(holding)
@@ -7178,17 +7385,17 @@ async def approve_company_application(
         name=a.company_name, legal_name=a.legal_name, tax_id=a.tax_id, industry=a.industry,
         contact_name=a.contact_name, contact_email=a.contact_email, contact_phone=a.contact_phone,
         address_line1=a.address_line1, city=a.city, state=a.state, zip_code=a.zip_code,
-        country="US", allowed_modes=a.allowed_modes or [], is_active=True,
+        country=a.country, allowed_modes=a.allowed_modes or [], is_active=True,
     )
     db.add(company)
     db.flush()
 
     code_base = re.sub(r"[^A-Za-z0-9]", "", a.warehouse_name).upper()[:3].ljust(3, "X")
-    wh_city = resolve_city(db, zip_code=a.warehouse_zip_code, city=a.warehouse_city, state=a.warehouse_state, create=True)
+    wh_city = resolve_city(db, zip_code=a.warehouse_zip_code, city=a.warehouse_city, state=a.warehouse_state, country=a.country, create=True)
     db.add(Warehouse(
         id=uuid.uuid4(), company_id=company.id, code=f"{code_base}-01", name=a.warehouse_name,
         address_line1=a.warehouse_address_line1, city=a.warehouse_city, state=a.warehouse_state,
-        city_id=wh_city.id if wh_city else None, zip_code=a.warehouse_zip_code, country="US",
+        city_id=wh_city.id if wh_city else None, zip_code=a.warehouse_zip_code, country=a.country,
         contact_name=a.contact_name, contact_phone=a.contact_phone, contact_email=a.contact_email,
         docks_count=a.warehouse_docks_count, is_origin_default=True, is_active=True,
     ))
@@ -7217,7 +7424,7 @@ async def approve_company_application(
         a.admin_email, "Tu empresa fue aprobada en Muevo",
         email_html("¡Tu empresa fue aprobada!", [
             f"{_h(a.company_name)} ya tiene cuenta en Muevo.",
-            f"Ingresá con {_h(a.admin_email)} y la contraseña que elegiste al registrarte, en /login.html.",
+            f"Ingresá con {_h(a.admin_email)} y la contraseña que elegiste al registrarte, en /{COUNTRIES[a.country]['slug']}/login.",
         ]),
     )
     return {"status": "approved", "company_id": str(company.id), "holding_id": str(holding.id), "user_id": str(user.id)}
@@ -7411,7 +7618,7 @@ async def transport_reject_route(
             entity_type="route_header", entity_id=header.id,
         )
         await notify_all_active_transport_companies(
-            db, "marketplace_reopened",
+            db, _route_country(db, header.company_id), "marketplace_reopened",
             f"Ruta reabierta a pujas — {header.route_number}",
             f"La ruta {header.route_number} volvió a estar disponible para ofertas.",
             entity_type="route_header", entity_id=header.id,
@@ -7523,7 +7730,7 @@ class DriverAcceptRequest(BaseModel):
     full_name:       str = Field(min_length=2, max_length=255)
     phone:           str = Field(min_length=7, max_length=30)
     password:        str = Field(min_length=8, max_length=72)
-    license_state:   str = Field(min_length=2, max_length=50)
+    license_state:   str = Field(min_length=1, max_length=50)
     license_expires: str = Field(pattern=r"^\d{4}-\d{2}-\d{2}$")   # YYYY-MM-DD
 
 
@@ -7654,6 +7861,7 @@ async def get_driver_invitation(token: str, request: Request, db: Session = Depe
     inv = _find_invitation(db, token)
     tc = db.get(TransportCompany, inv.transport_company_id)
     return {"company_name": tc.name if tc else "", "email": inv.email, "full_name": inv.full_name,
+            "country": tc.country if tc else DEFAULT_COUNTRY,
             "expires_at": inv.expires_at.isoformat()}
 
 
@@ -7676,9 +7884,9 @@ async def accept_driver_invitation(
         raise HTTPException(status_code=422, detail="Fecha de vencimiento de la licencia no válida")
     if expires.date() <= datetime.utcnow().date():
         raise HTTPException(status_code=422, detail="Tu licencia está vencida o vence hoy")
-    st = find_state(db, data.license_state)
+    st = find_state(db, data.license_state, tc.country)
     if not st:
-        raise HTTPException(status_code=422, detail="Estado de la licencia no reconocido: usá el código de dos letras (ej. FL)")
+        raise HTTPException(status_code=422, detail="Estado de la licencia no reconocido: elige uno de la lista")
     if db.execute(select(User.id).where(func.lower(User.email) == inv.email.lower())).first():
         raise HTTPException(status_code=409, detail="Ese correo ya tiene una cuenta en Muevo. Si es tuya, iniciá sesión.")
 
@@ -8050,6 +8258,7 @@ async def notify_driver(
     Usa la Expo Push API para entregar la notificación al dispositivo.
     """
     header = db.get(RouteHeader, uuid.UUID(route_id))
+    _require_route_action(db, current_user, header, "routes", "edit")
     if not header:
         raise HTTPException(status_code=404, detail="Ruta no encontrada")
 

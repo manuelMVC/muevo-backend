@@ -14,6 +14,8 @@
   [data-theme="light"] { --bg: #F4F4F2; --card: #FFFFFF; --white: #1A1A1A; --muted: #6B6B6B; --border: rgba(0,0,0,0.12); }
   body { background: var(--bg); color: var(--white); font-family: var(--font); font-size: 14px; line-height: 1.5; padding: 32px 16px 64px; }
   .wrap { max-width: 720px; margin: 0 auto; }
+  .where { float: right; font-size: 12px; color: var(--muted); }
+  [hidden] { display: none !important; }
   .brand { font-weight: 600; font-size: 18px; margin-bottom: 4px; }
   .brand small { color: var(--orange); font-size: 11px; letter-spacing: .5px; text-transform: uppercase; margin-left: 8px; }
   h1 { font-size: 22px; margin: 18px 0 6px; font-weight: 600; }
@@ -39,9 +41,10 @@
 </head>
 <body>
 <div class="wrap">
+  <div class="where"><span id="countryName"></span> · <a href="/">Cambiar país</a></div>
   <div class="brand">muevo<small>Transportistas</small></div>
-  <h1>Registrá tu empresa de transporte</h1>
-  <p class="lead">Completá los datos de tu empresa. Verificamos tu DOT o MC y tu seguro antes de activar la cuenta, y te avisamos por correo.</p>
+  <h1>Registra tu empresa de transporte</h1>
+  <p class="lead" id="lead">Completa los datos de tu empresa. Los verificamos antes de activar la cuenta y te avisamos por correo.</p>
 
   <div id="msg" class="msg" hidden></div>
 
@@ -51,7 +54,7 @@
       <div class="grid">
         <label>Nombre comercial<input id="company_name" required maxlength="255"></label>
         <label>Razón social<input id="legal_name" required maxlength="255"></label>
-        <label>EIN<input id="tax_id" required placeholder="12-3456789" maxlength="20"></label>
+        <label><span id="tax_label">Identificación fiscal</span><input id="tax_id" required maxlength="20"></label>
         <label>Tamaño de flota (vehículos)<input id="fleet_size" type="number" min="1" inputmode="numeric"></label>
       </div>
       <div class="modes" id="modes" role="group" aria-label="Servicios">
@@ -62,14 +65,14 @@
     </fieldset>
 
     <fieldset>
-      <legend>Licencias y seguro</legend>
+      <legend id="licenseLegend">Licencias y seguro</legend>
       <div class="grid">
-        <label>Número DOT<input id="dot_number" maxlength="30"></label>
-        <label>Número MC<input id="mc_number" maxlength="30"></label>
+        <label class="carrier">Número DOT<input id="dot_number" maxlength="30"></label>
+        <label class="carrier">Número MC<input id="mc_number" maxlength="30"></label>
         <label>Póliza de seguro<input id="insurance_policy_number" required maxlength="100"></label>
         <label>Vence el<input id="insurance_expires" type="date" required></label>
       </div>
-      <p class="hint" style="margin-top:8px">Indicá al menos el DOT o el MC.</p>
+      <p class="hint carrier" style="margin-top:8px">Indica al menos el DOT o el MC.</p>
     </fieldset>
 
     <fieldset>
@@ -80,8 +83,8 @@
         <label>Correo de contacto<input id="contact_email" type="email" required maxlength="255"></label>
         <label>Dirección<input id="address_line1" maxlength="255"></label>
         <label>Ciudad<input id="city" required maxlength="100"></label>
-        <label>Estado (2 letras)<input id="state" required maxlength="2" placeholder="FL" style="text-transform:uppercase"></label>
-        <label>Código postal<input id="zip_code" maxlength="10" inputmode="numeric"></label>
+        <label>Estado<select id="state" required></select></label>
+        <label class="zip">Código postal<input id="zip_code" maxlength="10" inputmode="numeric"></label>
       </div>
     </fieldset>
 
@@ -96,9 +99,10 @@
 
     <button class="primary" id="submitBtn" type="submit">Enviar solicitud</button>
   </form>
-  <p class="foot">¿Ya tenés cuenta? <a href="/login.html">Iniciá sesión</a></p>
+  <p class="foot">¿Ya tienes cuenta? <a id="loginLink" href="/login.html">Inicia sesión</a></p>
 </div>
 
+<script src="/country.js"></script>
 <script>
 const $ = id => document.getElementById(id);
 try { document.documentElement.setAttribute('data-theme', localStorage.getItem('muevo_theme') || 'dark'); } catch (e) {}
@@ -106,30 +110,56 @@ try { document.documentElement.setAttribute('data-theme', localStorage.getItem('
 function showMsg(text, kind) { const m = $('msg'); m.textContent = text; m.className = 'msg ' + kind; m.hidden = false; window.scrollTo({ top: 0, behavior: 'smooth' }); }
 
 function formatError(body) {
-  if (!body) return 'No pudimos enviar la solicitud. Probá de nuevo.';
+  if (!body) return 'No pudimos enviar la solicitud. Inténtalo de nuevo.';
   if (typeof body.detail === 'string') return body.detail;
   if (Array.isArray(body.detail)) {
-    const labels = { company_name: 'Nombre comercial', legal_name: 'Razón social', tax_id: 'EIN', insurance_policy_number: 'Póliza',
+    const labels = { company_name: 'Nombre comercial', legal_name: 'Razón social', tax_id: 'Identificación fiscal', insurance_policy_number: 'Póliza',
       insurance_expires: 'Vencimiento del seguro', contact_name: 'Contacto', contact_phone: 'Teléfono', city: 'Ciudad', state: 'Estado',
       admin_full_name: 'Nombre del administrador', admin_email: 'Correo del administrador', admin_password: 'Contraseña', service_modes: 'Servicios' };
-    return 'Revisá estos campos: ' + [...new Set(body.detail.map(d => labels[d.loc[d.loc.length - 1]] || d.loc[d.loc.length - 1]))].join(', ') + '.';
+    return 'Revisa estos campos: ' + [...new Set(body.detail.map(d => labels[d.loc[d.loc.length - 1]] || d.loc[d.loc.length - 1]))].join(', ') + '.';
   }
   return 'No pudimos enviar la solicitud.';
 }
+
+// El país sale de la URL (/us/..., /ve/...)
+let COUNTRY = null;
+(async function setupCountry() {
+  try {
+    COUNTRY = await Muevo.country();
+    if (!COUNTRY) throw new Error('país desconocido');
+    document.title = document.title + ' · ' + COUNTRY.name;
+    $('countryName').textContent = COUNTRY.name;
+    $('tax_label').textContent = COUNTRY.tax_label;
+    $('tax_id').placeholder = COUNTRY.tax_placeholder;
+    $('contact_phone').placeholder = COUNTRY.phone_placeholder;
+    if (!COUNTRY.has_zip) document.querySelectorAll('.zip').forEach(el => { el.hidden = true; });
+    $('loginLink').href = `/${COUNTRY.slug}/login`;
+    if (!COUNTRY.carrier_ids) {
+      document.querySelectorAll('.carrier').forEach(el => { el.hidden = true; });
+      $('licenseLegend').textContent = 'Seguro';
+    }
+    await Muevo.bindLocation(COUNTRY.iso2, 'state', 'city');
+  } catch (e) {
+    showMsg('No pudimos cargar los datos del país. Vuelve a la página principal e inténtalo de nuevo.', 'err');
+    $('submitBtn').disabled = true;
+  }
+})();
 
 $('form').addEventListener('submit', async e => {
   e.preventDefault();
   $('msg').hidden = true;
   const modes = [...document.querySelectorAll('#modes input:checked')].map(i => i.value);
-  if (!modes.length) return showMsg('Elegí al menos un tipo de servicio.', 'err');
+  if (!modes.length) return showMsg('Elige al menos un tipo de servicio.', 'err');
+  if (!COUNTRY) return showMsg('No pudimos identificar el país. Vuelve a la página principal.', 'err');
   const val = id => $(id).value.trim();
   const body = {
+    country: COUNTRY.iso2,
     company_name: val('company_name'), legal_name: val('legal_name'), tax_id: val('tax_id'),
     dot_number: val('dot_number') || null, mc_number: val('mc_number') || null,
     insurance_policy_number: val('insurance_policy_number'), insurance_expires: val('insurance_expires'),
     service_modes: modes, fleet_size: val('fleet_size') ? parseInt(val('fleet_size'), 10) : null,
     contact_name: val('contact_name'), contact_email: val('contact_email'), contact_phone: val('contact_phone'),
-    address_line1: val('address_line1') || null, city: val('city'), state: val('state').toUpperCase(), zip_code: val('zip_code') || null,
+    address_line1: val('address_line1') || null, city: val('city'), state: val('state'), zip_code: val('zip_code') || null,
     admin_full_name: val('admin_full_name'), admin_email: val('admin_email'), admin_password: $('admin_password').value,
   };
   $('submitBtn').disabled = true;
@@ -140,7 +170,7 @@ $('form').addEventListener('submit', async e => {
     $('form').hidden = true;
     showMsg(data.message || 'Solicitud recibida. Te avisamos por correo cuando la revisemos.', 'ok');
   } catch (err) {
-    showMsg('No pudimos conectar con el servidor. Probá de nuevo en unos minutos.', 'err');
+    showMsg('No pudimos conectar con el servidor. Inténtalo en unos minutos.', 'err');
   } finally {
     $('submitBtn').disabled = false;
   }
