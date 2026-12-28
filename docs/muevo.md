@@ -356,6 +356,7 @@ El diccionario de datos se generaba con scripts que vivían en una carpeta tempo
 - **Plataforma** (`require_platform_admin`): crear y editar tipos de vehículo, catálogos de módulos/acciones/permisos/perfiles y perfiles de otros usuarios (del mismo holding)
 - **Mensajes**: solo usuarios de warehouse y Muevo. **Conductores cercanos**: un transportista ve su flota
 - Se corrigió de paso un error 500 al reportar incidencias cuando el transportista o la compañía tenía dos o más administradores
+- **Datos de prueba**: `/api/v1/dev/seed` y `/dev/seed-routes` responden 404 salvo que el servidor arranque con `MUEVO_DEV_SEED=1` (no activarlo en producción)
 - **Verificado**: `test_accesos.py` (base real). La app móvil (`muevo/`) solo usa `GET /routes`, ubicación y token push
 
 ---
@@ -402,7 +403,7 @@ El diccionario de datos se generaba con scripts que vivían en una carpeta tempo
 - Geografía: `warehouse.html` no expone todavía el agrupamiento por zona ni los selectores de país/estado/ciudad; `companies` y `transport_companies` siguen con ciudad y estado en texto libre
 - Venezuela: ya hay URL y registro por país (4.18); faltan los portales: unidades, bolívares, mapa, textos y documentos del transportista
 - `POST /api/v1/batches/{id}/offer` falla siempre (error 500): usa `BatchStatus.OFFERED`, que no existe. Ningún portal lo llama; decidir si se repara o se retira junto con `/api/v1/batches` y `.../respond`
-- **Seguridad, antes de publicar**: `/api/v1/dev/seed` y `/dev/seed-routes` no piden sesión y crean usuarios con contraseña conocida (incluido un admin de Muevo); `/ws/tracking/{canal}` entrega ubicaciones sin autenticar
+- **Seguridad, antes de publicar**: `/ws/tracking/{canal}` entrega ubicaciones sin autenticar; cambiar las contraseñas de las cuentas demo si la base llega a producción
 - **Seguridad**: un super-admin de un holding puede asignar y quitar perfiles a usuarios de otro; una cuenta sin perfil pasa cualquier `require_permission` (incluido `config.*`, que edita los tipos de servicio globales)
 - `admin.html` es una versión mínima: el backend ya soporta editar perfiles, crear y editar warehouses y asignar perfiles a usuarios (`/admin/users/profiles`), pero la pantalla todavía no los expone
 - Un conductor puede estar asignado a varias rutas a la vez: no hay validación de solapamiento de horarios (el modal solo deshabilita a quien ya está en una ruta en curso)

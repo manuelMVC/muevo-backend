@@ -6037,7 +6037,14 @@ def _recalculate_batch_status(batch_id: uuid.UUID, db: Session):
 
 # ─── Seed data (desarrollo) ───────────────────────────────────────────────────
 
-@app.post("/api/v1/dev/seed", include_in_schema=False)
+def require_dev_seed() -> None:
+    """Los endpoints de datos de prueba crean cuentas con contraseña conocida (incluido un admin de Muevo)
+    y no piden sesión: apagados salvo que el servidor arranque con MUEVO_DEV_SEED=1."""
+    if os.getenv("MUEVO_DEV_SEED") != "1":
+        raise HTTPException(status_code=404, detail="Not Found")
+
+
+@app.post("/api/v1/dev/seed", include_in_schema=False, dependencies=[Depends(require_dev_seed)])
 async def seed_database(db: Session = Depends(get_db)):
     """
     Crea usuarios de prueba en la base de datos.
@@ -6263,7 +6270,7 @@ def serialize_metric(m: DriverMetric) -> dict:
     }
 
 
-@app.post("/api/v1/dev/seed-routes", include_in_schema=False)
+@app.post("/api/v1/dev/seed-routes", include_in_schema=False, dependencies=[Depends(require_dev_seed)])
 async def seed_routes(db: Session = Depends(get_db)):
     """
     Crea datos de prueba para el conductor demo usando el modelo vigente:

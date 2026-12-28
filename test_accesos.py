@@ -327,6 +327,21 @@ try:
     seen = {x["id"] for x in r.json()} if r.status_code == 200 else set()
     check("el transportista ve solo su flota", r.status_code == 200 and d1 in seen and d2 not in seen, f"{r.status_code} {seen}")
 
+    print("\n-- Datos de prueba (/dev/seed) --")
+    os.environ.pop("MUEVO_DEV_SEED", None)
+    before = q("select count(*) from users")[0][0]
+    for path in ("seed", "seed-routes"):
+        expect(f"sin MUEVO_DEV_SEED, /dev/{path}", client.post(f"/api/v1/dev/{path}"), 404)
+    check("no se creó ningún usuario", q("select count(*) from users")[0][0] == before)
+    os.environ["MUEVO_DEV_SEED"] = "1"
+    try:
+        main.require_dev_seed()      # se comprueba el control sin sembrar datos en la base
+        check("con MUEVO_DEV_SEED=1 el control deja pasar", True)
+    except main.HTTPException as e:
+        check("con MUEVO_DEV_SEED=1 el control deja pasar", False, e.detail)
+    finally:
+        del os.environ["MUEVO_DEV_SEED"]
+
     print("\nTODO OK" if not fallos else f"\n{len(fallos)} FALLOS")
 finally:
     print("--- Limpieza ---")
